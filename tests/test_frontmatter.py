@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import pytest
 import yaml
 
+from skills_papa.errors import ValidationError
 from skills_papa.frontmatter import (
     adapt_skill,
     parse_skill_markdown,
@@ -66,3 +68,18 @@ def test_universal_adapter_uses_portable_subset() -> None:
     assert "argument-hint" not in frontmatter
     assert "compatibility" in frontmatter
     assert any("invocation policy" in warning for warning in result.warnings)
+
+
+def test_indented_yaml_delimiter_in_description_is_content() -> None:
+    frontmatter, body = parse_skill_markdown(
+        b"---\nname: adapter-test\ndescription: |-\n  Intro\n  ---\n  Details\n---\n# Body\n"
+    )
+    assert frontmatter["description"] == "Intro\n---\nDetails"
+    assert body == "# Body\n"
+
+
+def test_adapter_rejects_a_nonstr_key_as_validation_error() -> None:
+    files, modes = source_files()
+    files["SKILL.md"] = files["SKILL.md"].replace(b"---\n# Adapter", b"42: extra\n---\n# Adapter")
+    with pytest.raises(ValidationError, match="keys must be strings"):
+        adapt_skill(files, modes, "codex")

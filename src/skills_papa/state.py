@@ -13,19 +13,23 @@ from .errors import ConflictError, StateError, ValidationError
 from .frontmatter import parse_skill_markdown
 from .models import (
     DEFAULT_ENABLED_TARGETS,
+    ENGINE_TARGETS,
     SCHEMA_VERSION,
+    SCOPED_TARGETS,
     FileRecord,
     PendingManifest,
     TargetSpec,
+    manifest_content_id,
 )
 from .util import (
     atomic_write_json,
-    content_id,
     immutable_mode,
     read_json,
+    sha256_bytes,
     sha256_file,
     utc_now,
     validate_relative_path,
+    validate_sha256,
     validate_skill_name,
 )
 from .vercel import DEFAULT_VERCEL_PACKAGE
@@ -70,12 +74,33 @@ def default_config() -> dict[str, Any]:
                 "root": str(home / ".config/opencode/skills"),
                 "protected_names": [],
             },
+            "qoder": {
+                "root": str(home / ".qoder/skills"),
+                "protected_names": [],
+            },
+            "kiro": {
+                "root": str(home / ".kiro/skills"),
+                "protected_names": [],
+            },
+            "antigravity": {
+                "root": str(home / ".gemini/config/skills"),
+                "protected_names": [],
+            },
             "universal": {
                 "root": str(home / ".agents/skills"),
                 "protected_names": [],
             },
         },
     }
+
+
+def validate_target_roots(roots: dict[str, Path]) -> None:
+    """Prevent an independent host from taking ownership of another host's files."""
+    resolved = [(name, root.expanduser().resolve()) for name, root in roots.items()]
+    for index, (target, root) in enumerate(resolved):
+        for other, other_root in resolved[:index]:
+            if root.is_relative_to(other_root) or other_root.is_relative_to(root):
+                raise ConflictError(f"{target} directory overlaps the {other} deployment root")
 
 
 def empty_registry() -> dict[str, Any]:
@@ -190,12 +215,28 @@ class State:
                 isinstance(item, str) for item in protected
             ):
                 raise StateError(f"invalid protected_names for target: {name}")
+            root = Path(target["root"]).expanduser()
             result[name] = TargetSpec(
                 name=name,
-                root=Path(target["root"]).expanduser(),
+                root=root,
                 protected_names=set(protected),
             )
+        validate_target_roots({name: spec.root for name, spec in result.items()})
+        for name in set(result).intersection((*SCOPED_TARGETS, *ENGINE_TARGETS)):
+            root = result[name].root
+            if not root.is_absolute() or root != root.resolve():
+                raise ConflictError(f"{name} target moved outside its enrolled root")
         return result
+
+    def require_no_unfinished_transactions(self) -> None:
+        for journal_path in sorted(self.transactions_dir.glob("*.json")):
+            journal = read_json(journal_path)
+            if isinstance(journal, dict) and journal.get("status") == "applying":
+                txid = journal.get("id") or journal_path.stem
+                raise StateError(
+                    "unfinished transaction blocks mutations; run "
+                    f"'skills-papa recover {txid} --apply'"
+                )
 
     @contextmanager
     def exclusive_lock(self, *, allow_unfinished: bool = False) -> Iterator[None]:
@@ -214,19 +255,7 @@ class State:
                     "another Skills Papa operation is already running"
                 ) from exc
             if not allow_unfinished:
-                unfinished = []
-                for journal_path in sorted(self.transactions_dir.glob("*.json")):
-                    journal = read_json(journal_path)
-                    if (
-                        isinstance(journal, dict)
-                        and journal.get("status") == "applying"
-                    ):
-                        unfinished.append(str(journal.get("id") or journal_path.stem))
-                if unfinished:
-                    raise StateError(
-                        "unfinished transaction blocks mutations; run "
-                        f"'skills-papa recover {unfinished[0]} --apply'"
-                    )
+                self.require_no_unfinished_transactions()
             os.ftruncate(descriptor, 0)
             os.write(descriptor, f"pid={os.getpid()}\n".encode("ascii"))
             yield
@@ -237,11 +266,13 @@ class State:
                 os.close(descriptor)
 
     def object_path(self, sha256: str, mode: int) -> Path:
+        validate_sha256(sha256)
         mode_key = immutable_mode(mode)
         return self.objects_dir / sha256[:2] / f"{sha256}.m{mode_key:o}"
 
     def manifest_path(self, name: str, manifest_id: str) -> Path:
         validate_skill_name(name)
+        validate_sha256(manifest_id)
         return self.manifests_dir / name / f"{manifest_id}.json"
 
     def build_pending_manifest(
@@ -279,28 +310,38 @@ class State:
         max_files = int(limits.get("max_files", 5000))
         max_bytes = int(limits.get("max_bytes", 250 * 1024 * 1024))
         source_paths: dict[str, Path] = {}
+        preserve = (origin or {}).get("type") in {"adopted-local", "local-package"}
+        ignored = set() if preserve else IGNORED_NAMES
         records: list[FileRecord] = []
+        directories = {}
         total_bytes = 0
         for root, directory_names, filenames in os.walk(skill_dir, followlinks=False):
             root_path = Path(root)
+            if preserve:
+                directory_mode = stat.S_IMODE(root_path.stat().st_mode)
+                directories[root_path.relative_to(skill_dir).as_posix()] = directory_mode
+                if directory_mode > 0o777:
+                    raise ValidationError(f"unsupported special directory mode: {root_path}")
             for directory_name in directory_names:
                 candidate = root_path / directory_name
-                if directory_name not in IGNORED_NAMES and candidate.is_symlink():
+                if directory_name not in ignored and candidate.is_symlink():
                     raise ValidationError(
                         f"symlinked directories are not accepted: {candidate}"
                     )
             directory_names[:] = [
                 item
                 for item in sorted(directory_names)
-                if item not in IGNORED_NAMES and not (root_path / item).is_symlink()
+                if item not in ignored and not (root_path / item).is_symlink()
             ]
             for filename in sorted(filenames):
-                if filename in IGNORED_NAMES or filename.endswith((".pyc", ".pyo")):
+                if filename in ignored or (not preserve and filename.endswith((".pyc", ".pyo"))):
                     continue
                 path = root_path / filename
                 if path.is_symlink():
                     raise ValidationError(f"symlinked files are not accepted: {path}")
                 if not path.is_file():
+                    if preserve:
+                        raise ValidationError(f"non-regular file in adopted directory: {path}")
                     continue
                 relative = validate_relative_path(
                     path.relative_to(skill_dir).as_posix()
@@ -313,14 +354,16 @@ class State:
                 if total_bytes > max_bytes:
                     raise ValidationError(f"skill exceeds byte limit ({max_bytes})")
                 mode = 0o755 if file_stat.st_mode & stat.S_IXUSR else 0o644
+                if preserve:
+                    mode = stat.S_IMODE(file_stat.st_mode)
+                    if mode > 0o777:
+                        raise ValidationError(f"unsupported special file mode: {path}")
                 file_hash = sha256_file(path)
                 records.append(FileRecord(relative, file_hash, size, mode))
                 source_paths[relative] = path
         if "SKILL.md" not in source_paths:
             raise ValidationError("SKILL.md was excluded unexpectedly")
-        manifest_id = content_id(
-            (record.path, record.sha256, record.mode) for record in records
-        )
+        manifest_id = manifest_content_id(records, directories)
         return PendingManifest(
             name=name,
             description=description,
@@ -328,6 +371,7 @@ class State:
             content_id=manifest_id,
             files=records,
             source_paths=source_paths,
+            directories=directories,
             origin=origin or {"type": "local", "path": str(skill_dir)},
         )
 
@@ -338,7 +382,8 @@ class State:
             destination.parent.mkdir(parents=True, exist_ok=True)
             if destination.exists():
                 if (
-                    not destination.is_file()
+                    destination.is_symlink()
+                    or not destination.is_file()
                     or sha256_file(destination) != record.sha256
                 ):
                     raise StateError(
@@ -351,8 +396,8 @@ class State:
             temporary_path = Path(temporary)
             try:
                 with (
-                    source.open("rb") as input_handle,
                     os.fdopen(descriptor, "wb") as output_handle,
+                    source.open("rb") as input_handle,
                 ):
                     while chunk := input_handle.read(1024 * 1024):
                         output_handle.write(chunk)
@@ -366,15 +411,27 @@ class State:
                 if temporary_path.exists():
                     temporary_path.unlink()
         manifest_path = self.manifest_path(pending.name, pending.content_id)
-        if not manifest_path.exists():
+        if manifest_path.exists():
+            self.load_manifest(pending.name, pending.content_id)
+        else:
             atomic_write_json(manifest_path, pending.as_manifest_dict())
 
     def load_manifest(self, name: str, manifest_id: str) -> dict[str, Any]:
         value = read_json(self.manifest_path(name, manifest_id))
         if not isinstance(value, dict) or value.get("content_id") != manifest_id:
             raise StateError(f"missing or corrupt manifest {name}@{manifest_id}")
-        if not isinstance(value.get("files"), list):
+        if value.get("name") != name or not isinstance(value.get("files"), list):
             raise StateError(f"manifest file list is invalid: {name}@{manifest_id}")
+        records = [FileRecord.from_dict(raw) for raw in value["files"]]
+        paths = {item.path for item in records}
+        directories = value.get("directories", {})
+        if not isinstance(directories, dict) or any(
+            (path != "." and validate_relative_path(path) != path) or type(mode) is not int or not 0 <= mode <= 0o777
+            for path, mode in directories.items()
+        ):
+            raise StateError(f"invalid manifest directory metadata: {name}@{manifest_id}")
+        if len(paths) != len(records) or "SKILL.md" not in paths or manifest_content_id(records, directories) != manifest_id:
+            raise StateError(f"manifest content mismatch: {name}@{manifest_id}")
         return value
 
     def manifest_files(
@@ -386,13 +443,15 @@ class State:
         for raw in manifest["files"]:
             record = FileRecord.from_dict(raw)
             object_path = self.object_path(record.sha256, record.mode)
-            if not object_path.is_file():
+            if object_path.is_symlink() or not object_path.is_file():
                 raise StateError(
                     f"missing object {record.sha256} for {name}@{manifest_id}"
                 )
             data = object_path.read_bytes()
             if len(data) != record.size:
                 raise StateError(f"object size mismatch: {object_path}")
+            if sha256_bytes(data) != record.sha256:
+                raise StateError(f"corrupt object: {object_path}")
             files[record.path] = data
             modes[record.path] = record.mode
         return files, modes

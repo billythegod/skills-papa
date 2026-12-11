@@ -27,11 +27,13 @@ The package is pinned in `config.json`:
 
 Accepted package forms are `skills`, `skills@latest`, and semantic `skills@X.Y.Z` versions. Prefer the tested pin. Upgrading the pin requires isolated provider, lock parsing, CLI, and live-source smoke tests.
 
+For subdirectory selection, a GitHub shorthand can include a ref, such as `owner/repository#main`. With an HTTP URL, use a supported tree URL with an explicit ref, or select the native Git fetcher. Verify the exact skill and subdirectory in the preview.
+
 ## Provenance retained
 
 When present, Papa reads the temporary project `skills-lock.json` and retains stable fields such as source identifier, source type, source URL, ref, skill path, upstream folder hash, and provider package. Papa's own content manifest remains authoritative for deployment and drift detection.
 
-URLs containing embedded HTTP credentials are never persisted. Generic Git/GitLab lock entries that lost their original host are rejected rather than guessed as GitHub sources.
+Supply HTTP credentials through Git or the authenticated provider. Papa rejects embedded HTTP credentials in direct remote URLs and lock entries. When a lock includes an invalid record for the requested skill, fix the source or lock before retrying. Generic Git/GitLab lock entries that lost their original host are rejected rather than guessed as GitHub sources.
 
 ## Importing existing locks
 

@@ -1,42 +1,40 @@
 ---
 name: skills-papa
-description: Govern Vercel and local Agent Skills across Codex, Claude Code, OpenCode, and universal roots with migration, compatibility adaptation, drift checks, centralized backups, atomic upgrades, rollback, and recovery. Use for shared skill lifecycle management, not for authoring unrelated skill content.
+description: Install, inventory, sync, upgrade, and roll back local agent skills with Skills Papa. Use it to manage shared skills, check which agent can find a skill, or change automatic invocation. 适用于盘点、安装、同步、更新本机技能，以及排查技能发现和自动调用。
 metadata:
-  version: 0.3.3
-  local_revision: 2026-09-10.1
+  version: 0.3.4+local.20261130.6
+  local_revision: 2026-11-30.6
   skills-papa/target-policies: '{"claude":true,"codex":true,"opencode":true}'
 ---
 # Skills Papa
 
-Use the bundled `skills-papa` CLI as the authority for managed skill state. Prefer an installed command; otherwise run it from this skill directory with `uv run --isolated --project <skill-directory> skills-papa`.
+Use the installed `skills-papa` CLI to manage shared agent skills. Papa tracks a skill’s source, the targets that receive it and the files each target should contain. Host discovery and automatic invocation are separate checks.
 
-Start with read-only evidence:
+## Inspect the current installation
 
-```bash
-skills-papa status
-skills-papa doctor
-skills-papa audit
-skills-papa upgrade --all
-```
+- Run `skills-papa --json status` for registrations and deployment hashes, `--json audit` for configured roots and directly installed entries, or `--json doctor` for integrity and unfinished transactions.
+- For a discovery question, use the client in the requested project. Check which path wins, whether it is enabled and whether the client advertises it to the model. In a managed installation, Papa’s own shared entry may live at `~/.agents/skills/skills-papa`. Get the bulk deployment roots from `audit`.
+- If the CLI is unavailable in a fresh environment with Python 3.11+ and PyYAML, run `PYTHONPATH="<skill-directory>/src" python3 -B -m skills_papa --json status`. The local managed CLI normally runs independently of its host copies.
 
-Every mutating command is a dry run unless `--apply` is present. Run and inspect the dry run first. A clear user request to add, migrate, upgrade, update, synchronize, enable, disable, remove, roll back, or recover a skill authorizes the matching `--apply` after the preview when targets are unambiguous; an audit, explanation, status, or upgrade-check request does not authorize `--apply`.
+## Distribute a local skill
 
-Use `upgrade <skill>` for the normal read-only check and `upgrade <skill> --apply` only after reviewing the old/new manifests, versions, enabled targets, and retired variants. For migrated or missing sources, use `--source` to establish a canonical upstream. Also use it after any direct edit to a deployed skill (typically the universal root): a plain `upgrade <skill> --apply` deploys the *registered* source and silently overwrites the local edits, so first re-establish the edited deployment as canonical (`upgrade <skill> --source <edited-deployment-path>`, review the previewed trees and version, then `--apply`) and treat a dry-run version *drop* against the live deployment as a stop signal. If an upgrade already overwrote newer local work, `rollback <upgrade-transaction> --apply` restores it. `upgrade --all` is check-only; do not simulate bulk apply with an unreviewed loop.
+Start with one skill. From its details, distribute that exact directory or registered version to the selected clients. From the home page, search by name or paste its local path. Use the local console’s distribution preview or `deploy-local <absolute-skill-directory> --target <host>`. The preview identifies the source, destination and required action. Apply the reviewed plan to the explicitly selected hosts and project roots. The distribution targets are actual clients. Papa lists each client separately and identifies any other readers of its native folder before applying. The generic library publication is kept for historical consumers. Unrelated copies with the same name retain their existing ownership.
 
-Remote `add` and replacement-source resolution use the pinned `vercel-labs/skills` provider by default. It may fetch and authenticate, but it writes only to a temporary project; Skills Papa remains the only component allowed to deploy into configured Agent roots. Use `--fetcher native` only for a reviewed Git-compatible source or when `npx` is unavailable.
+Use `scopes` to find the project owner and readers. Specify `--project`, `--host` and `--root` before the subcommand when a project has multiple roots. Adopt physical project directories without replacing their files. Track project-local discovery links or vendor-maintained directories with `project-link`; keep the original source intact.
 
-Use `import-lock` to associate already registered or migrated skills with sources from Vercel global or project lock files. It does not install missing skills or change live deployments. Inspect invalid, missing, and conflicting entries before `--apply`; never add `--skip-invalid` or `--replace-origin` without explicit intent.
+## Choose the operation by source
 
-Use `exclude NAME --owner OWNER` for skills whose native client performs integrity checks or owns their update lifecycle. Remove the Papa registration first, restore the skill with the owner's native installer, then apply the exclusion. Excluded skills remain visible to `audit` but must not be adopted, adapted, synchronized, or upgraded by Papa. Use `include` only for an explicit ownership transfer.
+- **Install and deploy.** Preview `add <source> --target <host> --sync`. Repeat with the same arguments and `--apply` to register and publish in one transaction.
+- **Publish edited library files.** Read the registered origin. For a library profile, edit reviewed material in `library/<name>/base/<name>` or the matching `overlays/<host>`. Preview `upgrade <name>` and apply the reviewed changes. A source replacement would discard the profile’s host variants.
+- **Restore or update.** Use `sync` to redeploy a registered snapshot. Use `upgrade` to compare it with its maintained source. For a regular registration, supply `--source` only when changing that source. `upgrade --all` checks sources individually and can fetch remote content.
+- **Change invocation.** Preview `invocation policy.json`. Select the exact skill and host with `auto`, `manual` or `inherit`. Use `codex-universal` for a Codex override on a registered universal fallback. Check client-level disable rules and permissions when verifying the result. Client-owned skills and Pi extensions retain their own configuration and update mechanisms.
 
-Before leaving the same skill name in both the configured Codex and universal roots, reconcile Codex discovery. Compare declared versions and managed manifests, allowing only the target-adapter differences described in [references/compatibility.md](references/compatibility.md). If versions are missing, unequal, or the same version hides substantive drift, stop before changing visibility: report both paths, versions, and a focused content difference, then ask the user which copy is authoritative. If they are equivalent, keep the universal deployment for other agents and add exactly one disabled `skills.config` entry for its `SKILL.md` in Codex configuration. Back up the configuration, preserve unrelated entries, validate it, and verify a fresh Codex skill list contains only the Codex copy. A synchronization request authorizes this duplicate-visibility cleanup only after equivalence is established; it never authorizes choosing between conflicting copies.
+Kiro and Antigravity have dedicated targets at `~/.kiro/skills` and `~/.gemini/config/skills`. Use `--target kiro` or `--target antigravity` for their own deployments. Kiro selects relevant skills with its native loader. Antigravity accepts a per-skill declaration that disables automatic model selection; the slash-command setting is separate. An older IDE-directory link may follow the managed Antigravity copy.
 
-After every synchronization that enables both `codex` and `universal` for a skill, make this duplicate-discovery reconciliation a required post-sync gate before reporting completion. Once each target is `status: ok` and the repeat upgrade check is `current`, compare the live Codex and universal copies; when they are equivalent under the target adapter, back up `~/.codex/config.toml` and add exactly one `enabled = false` `skills.config` entry for `~/.agents/skills/<skill-name>/SKILL.md`. This hides only the universal entry from Codex and does not disable the universal deployment for other agents. If the copies are not equivalent, stop and report the focused difference rather than hiding either copy.
+Qoder has a dedicated target at `~/.qoder/skills`. Use `--target qoder` for Qoder-specific deployments. Check both the dedicated path and the shared fallback when verifying effective discovery.
 
-Do not edit managed target directories directly. Never bypass unmanaged-destination conflicts with filesystem commands. Use `--on-conflict backup` only when the user intends Skills Papa to take ownership. Preserve `.system`, hidden entries, and unregistered skills.
+WorkBuddy and Cindy use both user and project scopes. Inspect `skills-papa --json scopes` before changing a project. Select its exact project, host and native root with `--project`, `--host` and `--root` before the subcommand. Use `adopt` for an existing owned physical directory. For a Cindy skill already maintained by a project or another local source, `binding` can manage Cindy activation without replacing the source or its discovery link. Host templates and plugin files remain with their original owners. See [scoped adoption and activation](references/operations.md#user-and-project-scopes).
 
-If a command reports an unfinished transaction, stop other mutations and inspect `recover <transaction>` before applying recovery. Use `--json` when results need programmatic inspection.
+After an applied change, keep the transaction ID, rerun the preview, and verify the affected deployment or client list. Use `rollback <id>` for a completed compatible transaction and `recover <id>` for an interrupted one. Both accept `--apply` after preview.
 
-- Read [references/operations.md](references/operations.md) for lifecycle commands, migration, and recovery.
-- Read [references/compatibility.md](references/compatibility.md) when diagnosing frontmatter conversion or target-specific behavior.
-- Read [references/vercel-skills.md](references/vercel-skills.md) for remote source resolution, lock import, provider configuration, and responsibility boundaries.
+[Operations](references/operations.md) · [Host compatibility](references/compatibility.md) · [Remote sources and lock import](references/vercel-skills.md)

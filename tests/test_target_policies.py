@@ -10,7 +10,7 @@ from skills_papa.frontmatter import (
     render_skill_markdown,
     validate_adapted_skill,
 )
-
+from skills_papa.invocation import apply_invocation, invocation_mode, refresh_checksums
 
 ABSENT = object()
 SIDECAR = (
@@ -142,3 +142,54 @@ def test_codex_rejects_malformed_sidecar_policy_with_clear_validation_error(poli
     )
     with pytest.raises(ValidationError, match="policy must be a mapping"):
         adapt_skill(files, modes, "codex")
+
+
+@pytest.mark.parametrize("allow", [False, True])
+def test_opencode_override_wins_over_its_preferred_metadata_flag(allow):
+    files, modes = package(json.dumps({"opencode": allow}))
+    original, body = parse_skill_markdown(files["SKILL.md"])
+    original["metadata"]["opencode/autoinvoke"] = not allow
+    files["SKILL.md"] = render_skill_markdown(original, body)
+
+    opencode = adapt_skill(files, modes, "opencode")
+    rendered, _ = parse_skill_markdown(opencode.files["SKILL.md"])
+    assert invocation_mode(opencode, "opencode") == ("auto" if allow else "manual")
+    assert rendered["disable-model-invocation"] is not allow
+    assert rendered["metadata"]["opencode/autoinvoke"] == str(allow).lower()
+    assert rendered["metadata"]["opencode/marker"] == "keep-on-universal"
+    universal = adapt_skill(files, modes, "universal")
+    assert parse_skill_markdown(universal.files["SKILL.md"])[0]["metadata"] == original["metadata"]
+
+
+@pytest.mark.parametrize("sidecar", [b"[a", b"[]", b"policy: []", b'policy: {allow_implicit_invocation: "false"}'])
+def test_codex_adapter_does_not_discard_malformed_policy(sidecar):
+    files, modes = package(source_disable=ABSENT, sidecar=sidecar)
+    with pytest.raises(ValidationError, match="agents/openai.yaml"):
+        adapt_skill(files, modes, "codex")
+
+
+def test_claude_manual_mode_preserves_explicit_access_restriction():
+    files, modes = package()
+    frontmatter, body = parse_skill_markdown(files["SKILL.md"])
+    frontmatter["user-invocable"] = False
+    files["SKILL.md"] = render_skill_markdown(frontmatter, body)
+    restricted = adapt_skill(files, modes, "claude")
+    assert invocation_mode(restricted, "claude") == "disabled"
+    with pytest.raises(ValidationError, match="requires user-invocable"):
+        apply_invocation(restricted, "claude", "manual")
+    automatic = apply_invocation(restricted, "claude", "auto")
+    assert invocation_mode(automatic, "claude") == "auto"
+    assert parse_skill_markdown(automatic.files["SKILL.md"])[0]["user-invocable"] is False
+
+
+@pytest.mark.parametrize("entry", [b"\xff", b"malformed", b"0" * 64 + b"  ../ignored", b"0" * 64 + b"  MANIFEST.sha256"])
+def test_checksum_refresh_rejects_invalid_or_unsafe_entries(entry):
+    with pytest.raises(ValidationError):
+        refresh_checksums({"MANIFEST.sha256": entry}, lambda _name: False)
+
+
+def test_checksum_refresh_rejects_duplicate_paths():
+    digest = b"0" * 64
+    manifest = digest + b"  SKILL.md\n" + digest + b" *./SKILL.md\n"
+    with pytest.raises(ValidationError, match="repeated package checksum path: SKILL.md"):
+        refresh_checksums({"MANIFEST.sha256": manifest, "SKILL.md": b"contents"}, lambda _name: True)

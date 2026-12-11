@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 from skills_papa.manager import Manager
+from skills_papa.models import SUPPORTED_TARGETS
 from skills_papa.state import State
 
 
@@ -12,7 +13,7 @@ from skills_papa.state import State
 def managed(tmp_path: Path) -> tuple[State, Manager, dict[str, Path]]:
     targets = {
         name: tmp_path / "targets" / name
-        for name in ("codex", "claude", "opencode", "universal")
+        for name in SUPPORTED_TARGETS
     }
     state = State(tmp_path / "state")
     manager = Manager(state)

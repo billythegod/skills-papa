@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "skills-papa"
-version = "0.3.3"
-description = "Safely manage and adapt Agent Skills across Codex, Claude Code, OpenCode, and universal skill roots."
+version = "0.3.4+local.20261130.6"
+description = "Safely manage and adapt Agent Skills across Codex, Claude Code, OpenCode, Qoder, Kiro, Antigravity, WorkBuddy, Cindy, and universal skill roots."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = ["PyYAML>=6.0.2,<7"]

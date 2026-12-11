@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import os
 import platform
@@ -40,11 +41,16 @@ def validate_skill_name(name: str) -> str:
 
 def validate_relative_path(value: str) -> str:
     path = PurePosixPath(value)
-    if not value or path.is_absolute() or ".." in path.parts or "." in path.parts:
+    if not path.parts or path.is_absolute() or ".." in path.parts or "." in path.parts:
         raise ValidationError(f"unsafe relative path in skill: {value!r}")
     if "\x00" in value:
         raise ValidationError("NUL byte in skill path")
     return path.as_posix()
+
+
+def validate_sha256(value: str) -> None:
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value):
+        raise StateError("invalid SHA-256 identifier")
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -71,11 +77,23 @@ def content_id(records: Iterable[tuple[str, str, int]]) -> str:
     return digest.hexdigest()
 
 
-def tree_hash(root: Path) -> str:
+def _has_bytecode_source(path: Path) -> bool:
+    if path.parent.name != "__pycache__" or path.suffix != ".pyc":
+        return False
+    try:
+        source = Path(importlib.util.source_from_cache(str(path)))
+    except ValueError:
+        return False
+    return source.is_file() and not source.is_symlink()
+
+
+def tree_hashes(root: Path, *, classify_bytecode: bool = True) -> tuple[str, str]:
+    """Return the full and source-backed-bytecode-free digests in one file read pass."""
     records: list[tuple[str, str, int]] = []
+    bytecode: set[str] = set()
     if not root.is_dir():
         raise StateError(f"expected directory does not exist: {root}")
-    for path in sorted(root.rglob("*")):
+    for path in root.rglob("*"):
         if path.is_symlink():
             target = os.readlink(path)
             records.append(
@@ -86,9 +104,19 @@ def tree_hash(root: Path) -> str:
                 )
             )
         elif path.is_file():
+            relative = path.relative_to(root).as_posix()
+            if classify_bytecode and _has_bytecode_source(path):
+                bytecode.add(relative)
             mode = stat.S_IMODE(path.stat().st_mode)
-            records.append((path.relative_to(root).as_posix(), sha256_file(path), mode))
-    return content_id(records)
+            records.append((relative, sha256_file(path), mode))
+    full = content_id(records)
+    without_bytecode = content_id(item for item in records if item[0] not in bytecode) if bytecode else full
+    return full, without_bytecode
+
+
+def tree_hash(root: Path, *, omit_python_bytecode: bool = False) -> str:
+    full, without_bytecode = tree_hashes(root, classify_bytecode=omit_python_bytecode)
+    return without_bytecode if omit_python_bytecode else full
 
 
 def read_json(path: Path, default: Any = None) -> Any:

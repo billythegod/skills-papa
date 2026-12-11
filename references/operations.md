@@ -38,21 +38,23 @@ skills-papa sync --on-conflict backup
 skills-papa sync --on-conflict backup --apply
 ```
 
-Do not apply synchronization until the migration report and invalid occurrences have been reviewed.
+Review invalid entries before applying. Migration preserves existing `library-profile` and `library-overlay` registrations, including when `--replace` is supplied. Use `upgrade <skill>` to publish those sources.
 
 ## Add and upgrade
 
 Local source:
 
 ```bash
-skills-papa add ./my-skill --target codex --target claude
+skills-papa add ./my-skill --target codex --target claude --sync
 skills-papa add ./my-skill --target codex --target claude --apply --sync
 ```
+
+With `--sync`, the preview checks destination conflicts. Applying creates one transaction for both registration and deployment. When replacing a registration, list every current target you want to keep. Use `disable` for a target you intend to retire.
 
 Remote sources use `vercel-labs/skills` by default. The provider handles GitHub, GitLab, generic Git, archives, well-known sources, and existing Git/`gh` authentication, but installs only into Papa's temporary project:
 
 ```bash
-skills-papa add owner/repository --skill my-skill
+skills-papa add owner/repository --skill my-skill --sync
 skills-papa add owner/repository --skill my-skill --apply --sync
 ```
 
@@ -78,30 +80,28 @@ skills-papa upgrade my-skill --apply
 
 Skills Papa stages every enabled deployment before changing a live target. It then records replaced directories under `backups/<upgrade-transaction>/<target>/<skill>/` and commits the registry in the same transaction. A staging or deployment error restores the previous registry and deployments. Use `rollback <upgrade-transaction> --apply` to restore a completed upgrade.
 
-### Syncing after direct edits to a deployed skill
+### Local library profiles and invocation
 
-The registered source — not the live deployment — is what `upgrade` deploys. If you edited a deployed skill in place (for example the universal root `~/.agents/skills/<name>`) while the registry still points at an older source snapshot, a plain `upgrade <name> --apply` rolls *every* enabled target, including the edited one, back to the stale registered source. Observed case (2026-09-06): a v2.6.0 registry source overwrote a v2.9.0 universal deployment across all four targets in one transaction.
+If `doctor` reports extra Python bytecode only, preview `upgrade <skill>`. When the source and every managed file still match, the plan offers to replace that deployment and back up the previous tree including its cache. Other changes still require reconciliation.
 
-Correct sequence after any direct edit:
+For a registered local library profile, edit the base tree or the matching host
+overlay, run `upgrade <skill>`, review the host changes, and apply with
+`--apply`. Disabled profiles remain available for later enablement. Do not
+point a profile at a deployed directory with `--source`.
 
-```bash
-# 1. dry-run the plain upgrade first; a version drop vs the live deployment is the stop signal
-skills-papa upgrade <name>
+Invocation policy persists independently of source versions. A policy file
+must use explicit names, for example:
 
-# 2. re-establish the edited deployment as the canonical source; review trees and version
-skills-papa upgrade <name> --source ~/.agents/skills/<name>
-
-# 3. apply, then verify each target's SKILL.md version and any new files
-skills-papa upgrade <name> --source ~/.agents/skills/<name> --apply
+```json
+{"codex":{"example":"manual"},"claude":{"example":"auto"},"codex-universal":{"shared":"manual"}}
 ```
 
-If the overwrite already happened, restore from the transaction backup:
-
-```bash
-skills-papa rollback <upgrade-transaction> --apply
-```
-
-The registry source (its manifest hash) changes only when a `--source` re-anchor is accepted, so one `--source` run also fixes subsequent plain `upgrade` checks.
+Run `skills-papa --json invocation policy.json` to preview, then repeat with
+`--apply`. `inherit` removes a local override. An invocation transaction
+preserves the source manifests and returns a rollback ID. Codex explicit-only
+uses the sidecar; `codex-universal` writes the same Codex-specific sidecar to
+the universal deployment without changing other frontmatter. Claude Code
+global overrides and OpenCode permission denials may still affect visibility.
 
 Migration intentionally records `origin.type=migration`, which has no remote update address. Establish a canonical upstream without editing the registry:
 
@@ -119,7 +119,7 @@ Check every registered skill:
 skills-papa upgrade --all
 ```
 
-`--all` is check-only in version 0.3.1. Unavailable sources are reported per skill and do not stop other checks. Review and apply each upgrade separately so every write has its own rollback boundary.
+`--all` is check-only. Unavailable sources are reported per skill and do not stop other checks. Review and apply each upgrade separately so every write has its own rollback boundary.
 
 The older command remains an alias for the same atomic behavior:
 
@@ -200,9 +200,9 @@ skills-papa rollback sync-YYYYMMDDTHHMMSSZ-xxxxxxxx
 skills-papa rollback sync-YYYYMMDDTHHMMSSZ-xxxxxxxx --apply
 ```
 
-Out-of-order rollback is refused after newer registry changes.
+The rollback preview checks the current registry revision, live paths and backups. A `sync --apply` with no changes preserves the revision.
 
-If a process stopped during a transaction, all other writes are blocked:
+If a process stopped during a transaction, use the unfinished transaction ID reported by `doctor`. An interrupted rollback has its own `rollback-…` ID. Previewing `recover` on that ID shows the remaining work. Unrelated writes stay blocked until the incomplete transaction has been resolved.
 
 ```bash
 skills-papa recover sync-YYYYMMDDTHHMMSSZ-xxxxxxxx
@@ -212,9 +212,44 @@ skills-papa doctor
 
 ## Export for editing
 
-Managed manifests are immutable. Export one before editing, then add it back with `--replace`:
+Export a copy of a registered snapshot when you need to inspect or edit its files. Choose a destination path that does not exist yet.
 
-```bash
+```sh
+skills-papa export my-skill ./editable-my-skill
 skills-papa export my-skill ./editable-my-skill --apply
-skills-papa add ./editable-my-skill --replace --apply --sync
 ```
+
+For a regular registration, preview `add ./editable-my-skill --replace --sync` with every target you intend to keep. For a library profile, bring the reviewed edits into the base or matching overlay and preview `upgrade my-skill`. This preserves the other hosts’ source variants.
+
+## User and project scopes
+
+For an existing installation, add an explicitly chosen user target with `init --target workbuddy=…` or `init --target cindy=…`. Check for overlaps with real roots such as Universal first. For a project the target directory must lie inside the project, and a single enrollment selects one physical root.
+
+```sh
+skills-papa --project "$project" init --target "workbuddy=$project/.workbuddy/skills"
+skills-papa --project "$project" init --target "workbuddy=$project/.workbuddy/skills" --apply
+skills-papa --project "$project" --host workbuddy --root "$project/.workbuddy/skills" status
+skills-papa --project "$project" --host workbuddy adopt my-skill --target workbuddy
+```
+
+Preview `adopt` and use its tree fingerprint and registry revision when applying. The deployment stays in its original directory, with its file and directory modes. For later releases, edit the adopted source shown in the result and preview `upgrade` in the same scope. Papa checks the deployment for independent edits before writing. For a fresh project skill use `add --target <host> --sync` in the selected scope. Use `rollback` against the exact registry that issued its transaction.
+
+WorkBuddy author policy accepts `auto`, `manual` and `inherit` via `invocation` in the selected registry. The installed file’s declaration and WorkBuddy’s user override are separate. A user override can still restrict a project skill.
+
+For a Cindy reference, preview `binding adopt <name> --target cindy --path <native-skill-directory>`, then repeat with `--apply`. A user-owned external source must be explicitly approved using its exact `--source-root` when it is not a registered deployment. `binding list --target cindy` lists IDs, paths, validation results and native activation. `binding disable <id>` and `binding enable <id>` accept `--target cindy` and use Cindy's activation preferences keyed by physical source. Multiple Cindy engine paths that resolve to that same source share the native switch. Binding transactions have their own `binding rollback` and `binding recover` commands. The original file, source link, and other clients' invocation metadata stay intact.
+
+In the Cindy user scope, `binding import-engines --target cindy` previews activation references for verified physical Claude and Codex skill deployments already registered in this inventory. Applying the batch registers those references together. Cindy activation preferences and skill files are unchanged by the import.
+
+## Local distribution and project sources
+
+```sh
+skills-papa --json inspect-local "$source"
+skills-papa --json deploy-local "$source" --target claude
+skills-papa --project "$project" --host kiro --root "$project/.kiro/skills" --json deploy-local "$source" --target kiro
+```
+
+Use the same destination on apply. A preview includes a source fingerprint, the destination identity and the registry revision. A changed origin, destination or registration requires a new preview. Each successful destination has a reversible transaction. An ordinary `sync` reads the registered snapshot. To publish a changed local package from the same location, preview `deploy-local` again.
+
+The console starts distribution with one selected skill. Each destination is a client and a user or project scope. Historical universal publications can supply a source. `deploy-local` accepts only client targets. Cindy Codex and Cindy Pi have separate user-level targets. For Cindy Pi, enroll the skills directory of a local Pi package registered in its managed package store. Pi and ZCode also support project skills. Use `init --target HOST=PATH --reader HOST` to enroll an additional reader on a physical root. Scope selectors and paths identify a project independently of its display name. Where the client also loads inherited or shared skills, confirm the winning path in the client.
+
+`project-link adopt` records a discovery link or a named vendor-controlled project source without changing its contents. The catalog retains the original link target, declared version and invocation metadata. `project-link list` distinguishes source drift from a missing or redirected entry. A link transaction rolls back that catalog entry. File updates remain with the original maintainer, and a prior Cindy native activation binding continues to use its own transaction history.

@@ -11,6 +11,7 @@ from skills_papa.errors import ConflictError, StateError, ValidationError
 from skills_papa.frontmatter import parse_skill_markdown
 from skills_papa.manager import Manager
 from skills_papa.state import State
+from skills_papa.util import atomic_write_json
 
 
 def register(
@@ -83,6 +84,78 @@ def test_unmanaged_conflict_requires_explicit_backup(managed, tmp_path: Path) ->
     assert "Existing unmanaged" in (unmanaged / "SKILL.md").read_text()
 
 
+def test_noop_sync_leaves_previous_rollback_available(managed, tmp_path: Path) -> None:
+    state, manager, targets = managed
+    skill = make_skill(tmp_path / "input")
+    pending = state.build_pending_manifest(skill)
+    transaction = manager.apply_register(pending, ["codex"], sync=True)["transaction"]
+    before = state.registry_path.read_bytes()
+
+    repeated = manager.apply_sync([pending.name])
+    assert repeated["changes"] == []
+    assert repeated["transaction"] is None
+    assert state.registry_path.read_bytes() == before
+    assert manager.rollback(transaction, apply=False)["changes"]
+
+    manager.rollback(transaction, apply=True)
+    assert pending.name not in state.registry()["skills"]
+    assert not (targets["codex"] / pending.name).exists()
+
+
+def test_rollback_preview_refuses_another_unfinished_transaction(managed, tmp_path: Path) -> None:
+    state, manager, _ = managed
+    pending = state.build_pending_manifest(make_skill(tmp_path / "input"))
+    transaction = manager.apply_register(pending, ["codex"], sync=True)["transaction"]
+    unfinished = state.transactions_dir / "interrupted.json"
+    atomic_write_json(unfinished, {"status": "applying", "id": "interrupted"})
+    for apply in (False, True):
+        with pytest.raises(StateError, match="recover interrupted"):
+            manager.rollback(transaction, apply=apply)
+
+
+def test_add_sync_restores_files_and_registry_after_install_failure(managed, tmp_path: Path, monkeypatch) -> None:
+    state, manager, targets = managed
+    pending = state.build_pending_manifest(make_skill(tmp_path / "input"))
+    existing = make_skill(targets["claude"], body="Unmanaged original.\n")
+    before = state.registry_path.read_bytes()
+    original = (existing / "SKILL.md").read_bytes()
+    codex_destination = targets["codex"] / pending.name
+    replace = os.replace
+
+    def fail_codex_install(source, destination):
+        if Path(destination) == codex_destination and Path(source).name.startswith(".skills-papa-"):
+            assert (existing / "SKILL.md").read_bytes() != original
+            raise OSError("simulated second-target install failure")
+        return replace(source, destination)
+
+    monkeypatch.setattr(os, "replace", fail_codex_install)
+    with pytest.raises(OSError, match="second-target install failure"):
+        manager.apply_register(pending, ["claude", "codex"], sync=True, on_conflict="backup")
+
+    assert state.registry_path.read_bytes() == before
+    assert (existing / "SKILL.md").read_bytes() == original
+    assert not codex_destination.exists()
+    assert manager.doctor()["ok"]
+
+
+def test_disable_removes_a_legacy_deployment_without_enablement(managed, tmp_path: Path) -> None:
+    state, manager, targets = managed
+    pending = state.build_pending_manifest(make_skill(tmp_path / "input"))
+    manager.apply_register(pending, ["codex", "claude"], sync=True)
+    registry = state.registry()
+    registry["skills"][pending.name]["enabled_targets"] = ["codex"]
+    state.save_registry(registry)
+    claude_path = targets["claude"] / pending.name
+
+    preview = manager.set_enabled(pending.name, "claude", False, apply=False)
+    assert preview["changes"][0]["path"] == str(claude_path)
+    applied = manager.set_enabled(pending.name, "claude", False, apply=True)
+    assert preview["changes"] == applied["changes"]
+    assert not claude_path.exists()
+    assert pending.name not in state.registry()["deployments"]["claude"]
+    assert (state.backups_dir / applied["transaction"] / "claude" / pending.name).is_dir()
+
+
 def test_disable_enable_remove_and_out_of_order_rollback(
     managed, tmp_path: Path
 ) -> None:
@@ -94,8 +167,9 @@ def test_disable_enable_remove_and_out_of_order_rollback(
     assert not (targets["opencode"] / "sample-skill").exists()
     manager.set_enabled("sample-skill", "opencode", True, apply=True)
     assert (targets["opencode"] / "sample-skill").is_dir()
-    with pytest.raises(ConflictError):
-        manager.rollback(first["transaction"], apply=True)
+    for apply in (False, True):
+        with pytest.raises(ConflictError, match="out-of-order transaction"):
+            manager.rollback(first["transaction"], apply=apply)
     removed = manager.remove("sample-skill", apply=True)
     assert removed["transaction"].startswith("remove-")
     assert "sample-skill" not in state.registry()["skills"]
@@ -162,8 +236,9 @@ def test_rollback_refuses_drifted_destination(managed, tmp_path: Path) -> None:
     deployed = targets["codex"] / "sample-skill/SKILL.md"
     deployed.chmod(0o644)
     deployed.write_text(deployed.read_text() + "\nmanual edit\n")
-    with pytest.raises(ConflictError):
-        manager.rollback(applied["transaction"], apply=True)
+    for apply in (False, True):
+        with pytest.raises(ConflictError, match="has drifted"):
+            manager.rollback(applied["transaction"], apply=apply)
     assert "manual edit" in deployed.read_text()
 
 
@@ -385,3 +460,274 @@ def test_import_vercel_origin_refuses_authoritative_source_without_override(
         {"sample-skill": origin}, replace_origin=True
     )
     assert applied["transaction"].startswith("import-lock-")
+
+
+@pytest.mark.parametrize("failure_point", ["restore", "source-journal", "rollback-journal"])
+def test_interrupted_rollback_can_finish_from_disk(managed, tmp_path, monkeypatch, failure_point):
+    import skills_papa.manager as manager_module
+    from skills_papa.util import read_json, tree_hash
+
+    state, manager, targets = managed
+    pending = state.build_pending_manifest(make_skill(tmp_path / "input"))
+    originals = {target: make_skill(targets[target], body=f"Original {target}") for target in ("claude", "codex")}
+    hashes = {target: tree_hash(path) for target, path in originals.items()}
+    tx = manager.apply_register(pending, originals, sync=True, on_conflict="backup")["transaction"]
+    move, write = manager_module._move_exact, manager_module.atomic_write_json
+
+    def interrupt_restore(source, destination):
+        if failure_point == "restore" and source == state.backups_dir / tx / "claude" / pending.name:
+            raise OSError("interrupted rollback")
+        move(source, destination)
+
+    def interrupt_write(path, value):
+        if ((failure_point == "source-journal" and value.get("status") == "rolled-back")
+                or (failure_point == "rollback-journal" and value.get("action") == "rollback"
+                    and value.get("status") == "completed")):
+            raise OSError("interrupted rollback")
+        write(path, value)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(manager_module, "_move_exact", interrupt_restore)
+        patch.setattr(manager_module, "atomic_write_json", interrupt_write)
+        with pytest.raises(OSError, match="interrupted rollback"):
+            manager.rollback(tx, apply=True)
+
+    interrupted = next(state.transactions_dir.glob("rollback-*.json"))
+    assert read_json(interrupted)["status"] == "applying"
+    with pytest.raises(StateError, match="unfinished transaction"):
+        manager.apply_sync()
+    restarted = Manager(State(state.home))
+    preview = restarted.recover(interrupted.stem, apply=False)
+    restored = restarted.recover(interrupted.stem, apply=True)
+    assert preview["changes"] == restored["changes"]
+    assert read_json(interrupted)["status"] == "completed"
+    assert read_json(state.transactions_dir / f"{tx}.json")["status"] == "rolled-back"
+    assert pending.name not in state.registry()["skills"]
+    assert state.registry()["revision"] == 2
+    assert {target: tree_hash(path) for target, path in originals.items()} == hashes
+
+
+@pytest.mark.parametrize("interrupted_move", ["save", "restore"])
+@pytest.mark.parametrize("changed_copy", [False, True])
+def test_rollback_recovers_only_identical_cross_device_copies(
+    managed, tmp_path, monkeypatch, interrupted_move, changed_copy
+):
+    import errno
+
+    from skills_papa.util import read_json, tree_hash
+
+    class InterruptedMove(BaseException):
+        pass
+
+    state, manager, targets = managed
+    pending = state.build_pending_manifest(make_skill(tmp_path / "input"))
+    live = make_skill(targets["codex"], body="Original deployment")
+    original_hash = tree_hash(live)
+    tx = manager.apply_register(pending, ["codex"], sync=True, on_conflict="backup")["transaction"]
+    installed_hash = tree_hash(live)
+    backup = state.backups_dir / tx / "codex" / pending.name
+    moved = live if interrupted_move == "save" else backup
+    replace = os.replace
+
+    def interrupt_after_publish(source, destination):
+        if source == moved and destination.parent.name.startswith(".skills-papa-move-"):
+            raise InterruptedMove()
+        if source == moved:
+            raise OSError(errno.EXDEV, "cross-device move")
+        return replace(source, destination)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", interrupt_after_publish)
+        with pytest.raises(InterruptedMove):
+            manager.rollback(tx, apply=True)
+
+    journal = next(state.transactions_dir.glob("rollback-*.json"))
+    saved = state.backups_dir / journal.stem / "codex" / pending.name
+    assert read_json(journal)["status"] == "applying"
+    assert tree_hash(live) == (installed_hash if interrupted_move == "save" else original_hash)
+    assert tree_hash(saved) == installed_hash
+    assert tree_hash(backup) == original_hash
+    if changed_copy:
+        (moved / "local.txt").write_text("Edited after interruption")
+    before = state.registry()
+    before_hashes = {path: tree_hash(path) for path in (live, backup, saved)}
+    if changed_copy:
+        for apply in (False, True):
+            with pytest.raises(ConflictError, match="rollback files have changed"):
+                manager.recover(journal.stem, apply=apply)
+        assert state.registry() == before
+        assert {path: tree_hash(path) for path in before_hashes} == before_hashes
+        assert read_json(journal)["status"] == "applying"
+    else:
+        preview = manager.recover(journal.stem, apply=False)
+        assert state.registry() == before
+        assert {path: tree_hash(path) for path in before_hashes} == before_hashes
+        recovered = manager.recover(journal.stem, apply=True)
+        assert recovered["changes"] == preview["changes"]
+        assert pending.name not in state.registry()["skills"]
+        assert tree_hash(live) == original_hash
+        assert tree_hash(saved) == installed_hash
+        assert not backup.exists()
+        assert read_json(journal)["status"] == "completed"
+
+
+def test_remove_checks_recorded_location_before_touching_a_reconfigured_root(managed, tmp_path):
+    state, manager, targets = managed
+    pending = state.build_pending_manifest(make_skill(tmp_path / "input"))
+    manager.apply_register(pending, ["codex"], sync=True)
+    new_root = tmp_path / "replacement"
+    unrelated = make_skill(new_root, body="Unmanaged skill")
+    config = state.config()
+    config["targets"]["codex"]["root"] = str(new_root)
+    atomic_write_json(state.config_path, config)
+    for apply in (False, True):
+        with pytest.raises(ConflictError, match="path does not match"):
+            manager.remove(pending.name, apply=apply)
+    assert unrelated.is_dir() and (targets["codex"] / pending.name).is_dir()
+    assert pending.name in state.registry()["skills"]
+
+
+def test_same_size_corrupt_object_blocks_sync_and_export(managed, tmp_path):
+    state, manager, targets = managed
+    pending = state.build_pending_manifest(make_skill(tmp_path / "input"))
+    manager.apply_register(pending, ["codex"])
+    record = next(item for item in pending.files if item.path.endswith(".sh"))
+    obj = state.object_path(record.sha256, record.mode)
+    data = obj.read_bytes()
+    obj.chmod(0o644)
+    obj.write_bytes(bytes([data[0] ^ 1]) + data[1:])
+    with pytest.raises(StateError, match="corrupt object"):
+        manager.apply_sync()
+    for apply in (False, True):
+        with pytest.raises(StateError, match="corrupt object"):
+            manager.export(pending.name, tmp_path / "export", apply=apply)
+    assert not (tmp_path / "export").exists()
+    assert not (targets["codex"] / pending.name).exists()
+
+
+def test_recovery_retries_after_registry_restored_but_journal_write_failed(managed, tmp_path, monkeypatch):
+    import skills_papa.manager as manager_module
+    from skills_papa.util import read_json, tree_hash
+
+    state, manager, targets = managed
+    pending = state.build_pending_manifest(make_skill(tmp_path / "input"))
+    original = make_skill(targets["codex"], body="Original deployment")
+    original_hash = tree_hash(original)
+    tx = manager.apply_register(pending, ["codex"], sync=True, on_conflict="backup")["transaction"]
+    path = state.transactions_dir / f"{tx}.json"
+    journal = read_json(path)
+    journal["status"] = "applying"
+    atomic_write_json(path, journal)
+    write = manager_module.atomic_write_json
+
+    def fail_on_finish(path, value):
+        if value.get("status") == "recovered":
+            raise OSError("recovery interrupted")
+        write(path, value)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(manager_module, "atomic_write_json", fail_on_finish)
+        with pytest.raises(OSError, match="recovery interrupted"):
+            manager.recover(tx, apply=True)
+    assert manager.recover(tx, apply=True)["apply"]
+    assert tree_hash(original) == original_hash
+    assert state.registry() == journal["registry_before"]
+
+
+def test_cross_device_copy_failure_does_not_publish_a_partial_backup(tmp_path, monkeypatch):
+    import errno
+    import shutil
+
+    from skills_papa.manager import _move_exact
+
+    source = make_skill(tmp_path / "input")
+    backup = tmp_path / "backup" / source.name
+    replace = os.replace
+
+    def cross_device(left, right):
+        if left == source and right == backup:
+            raise OSError(errno.EXDEV, "cross-device move")
+        replace(left, right)
+
+    def partial_copy(src, dst, **kwargs):
+        dst.mkdir()
+        (dst / "partial").write_bytes(b"partial")
+        raise OSError("copy interrupted")
+
+    monkeypatch.setattr(os, "replace", cross_device)
+    monkeypatch.setattr(shutil, "copytree", partial_copy)
+    with pytest.raises(OSError, match="copy interrupted"):
+        _move_exact(source, backup)
+    assert (source / "SKILL.md").is_file()
+    assert list(backup.parent.iterdir()) == []
+
+
+def test_enable_preview_and_apply_report_same_unmanaged_conflict(managed, tmp_path):
+    state, manager, targets = managed
+    pending = state.build_pending_manifest(make_skill(tmp_path / "input"))
+    manager.apply_register(pending, ["claude"], sync=True)
+    local = make_skill(targets["codex"], body="Locally installed")
+    before = state.registry()
+    for apply in (False, True):
+        with pytest.raises(ConflictError, match="unmanaged destination"):
+            manager.set_enabled(pending.name, "codex", True, apply=apply)
+    assert state.registry() == before
+    assert "Locally installed" in (local / "SKILL.md").read_text()
+
+
+def test_upgrade_preserves_edit_made_during_staging(managed, tmp_path, monkeypatch):
+    state, manager, targets = managed
+    source = make_skill(tmp_path / "input")
+    original = state.build_pending_manifest(source)
+    manager.apply_register(original, ["codex"], sync=True)
+    rewrite_skill(source, version="2.0.0", body="Upgraded")
+    updated = state.build_pending_manifest(source)
+    before = state.registry()
+    stage = manager._stage_skill
+    new_file = targets["codex"] / original.name / "local.txt"
+
+    def locally_edited(*args):
+        result = stage(*args)
+        new_file.write_text("Concurrent edit")
+        return result
+
+    monkeypatch.setattr(manager, "_stage_skill", locally_edited)
+    with pytest.raises(ConflictError, match="changed during transaction"):
+        manager.apply_upgrade(updated)
+    assert new_file.read_text() == "Concurrent edit"
+    assert state.registry() == before
+
+
+def test_new_process_can_recover_after_rollback_worker_exits(managed, tmp_path):
+    import subprocess
+    import sys
+    import textwrap
+
+    from skills_papa.util import tree_hash
+
+    state, manager, targets = managed
+    pending = state.build_pending_manifest(make_skill(tmp_path / "input"))
+    old = make_skill(targets["codex"], body="Original")
+    wanted = tree_hash(old)
+    tx = manager.apply_register(pending, ["codex"], sync=True, on_conflict="backup")["transaction"]
+    child_code = textwrap.dedent("""
+        import os
+        import sys
+        from pathlib import Path
+        import skills_papa.manager as module
+        from skills_papa.state import State
+
+        manager = module.Manager(State(Path(sys.argv[1])))
+        move = module._move_exact
+        def exit_after_first_move(source, destination):
+            move(source, destination)
+            os._exit(91)
+        module._move_exact = exit_after_first_move
+        manager.rollback(sys.argv[2], apply=True)
+    """)
+    child = subprocess.run([sys.executable, "-c", child_code, str(state.home), tx], check=False)
+    assert child.returncode == 91
+    rollback = next(state.transactions_dir.glob("rollback-*.json")).stem
+    assert manager.recover(rollback, apply=True)["apply"]
+    assert tree_hash(old) == wanted
+    assert pending.name not in state.registry()["skills"]

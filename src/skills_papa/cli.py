@@ -9,8 +9,15 @@ from typing import Any
 
 from .errors import SkillsPapaError, ValidationError
 from .fetch import resolve_source
-from .manager import Manager
-from .models import VERSION
+from .library import upgrade_library
+from .manager import LIBRARY_ORIGINS, Manager
+from .models import (
+    DEFAULT_ENABLED_TARGETS,
+    DISTRIBUTION_TARGETS,
+    PROJECT_HOSTS,
+    SUPPORTED_TARGETS,
+    VERSION,
+)
 from .state import State
 from .vercel import (
     default_vercel_lock_path,
@@ -19,13 +26,18 @@ from .vercel import (
 )
 
 
+class UsageError(SkillsPapaError):
+    """Invalid command-line arguments."""
+
+
+class _JsonArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        raise UsageError(message)
+
+
 def default_state_home() -> Path:
     configured = os.environ.get("SKILLS_PAPA_HOME")
-    return (
-        Path(configured).expanduser()
-        if configured
-        else Path.home() / ".local/share/skills-papa"
-    )
+    return Path(configured) if configured else Path.home() / ".local/share/skills-papa"
 
 
 def _target_override(value: str) -> tuple[str, str]:
@@ -37,23 +49,51 @@ def _target_override(value: str) -> tuple[str, str]:
     return name, path
 
 
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+def build_parser(*, json_errors: bool = False) -> argparse.ArgumentParser:
+    parser_type = _JsonArgumentParser if json_errors else argparse.ArgumentParser
+    parser = parser_type(
         prog="skills-papa",
         description="Safely manage Agent Skills across multiple coding agents.",
     )
-    parser.add_argument(
-        "--home", type=Path, default=default_state_home(), help="state directory"
-    )
+    parser.add_argument("--host", choices=PROJECT_HOSTS, help="select an enrolled project host")
+    parser.add_argument("--root", type=Path, help="select an enrolled project skill root")
+    parser.add_argument("--project", type=Path, help="select the exact project registry")
+    parser.add_argument("--home", type=Path, help="state directory")
     parser.add_argument(
         "--json", action="store_true", help="emit machine-readable JSON"
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
+    native_links = subparsers.add_parser("binding", help="manage registered native skill links")
+    from .bindings import configure
+
+    configure(native_links)
+    from .project_links import configure as configure_project_links
+    configure_project_links(subparsers.add_parser("project-link", help="manage references to project-owned skill links"))
+    configure_project_links(subparsers.add_parser("native-link", help="register native links and pin their physical sources"))
+    subparsers.add_parser("scopes", help="list the user and enrolled project registries")
+    adopt = subparsers.add_parser("adopt", help="register an existing native directory and keep its files intact")
+    adopt.add_argument("skill")
+    adopt.add_argument("--target", choices=SUPPORTED_TARGETS, required=True)
+    adopt.add_argument("--expect-path", help="require this tree fingerprint")
+    adopt.add_argument("--expect-revision", type=int)
+    adopt.add_argument("--apply", action="store_true")
     init_parser = subparsers.add_parser(
         "init", help="initialize an isolated Skills Papa state"
     )
+    init_parser.add_argument("--reader", action="append", choices=PROJECT_HOSTS, default=[])
+    inspect = subparsers.add_parser("inspect-local", help="inspect an exact local skill package")
+    inspect.add_argument("source", type=Path)
+    deploy = subparsers.add_parser("deploy-local", help="deploy an exact local package to a single target")
+    deploy.add_argument("source", type=Path)
+    deploy.add_argument("--target", choices=DISTRIBUTION_TARGETS, required=True)
+    deploy.add_argument("--reader", action="append", choices=PROJECT_HOSTS, default=[])
+    deploy.add_argument("--expect-path")
+    deploy.add_argument("--expect-source")
+    deploy.add_argument("--expect-destination")
+    deploy.add_argument("--expect-revision", type=int)
+    deploy.add_argument("--apply", action="store_true")
     init_parser.add_argument(
         "--target", action="append", default=[], type=_target_override
     )
@@ -82,7 +122,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_parser.add_argument(
         "--target",
         action="append",
-        choices=["codex", "claude", "opencode", "universal"],
+        choices=SUPPORTED_TARGETS,
     )
     add_parser.add_argument(
         "--replace", action="store_true", help="replace an existing source"
@@ -94,6 +134,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--on-conflict", choices=["error", "backup"], default="error"
     )
     add_parser.add_argument("--apply", action="store_true")
+
+    invocation = subparsers.add_parser(
+        "invocation", help="preview or apply host-specific auto/manual invocation for managed deployments"
+    )
+    invocation.add_argument("policy", type=Path, help="JSON target-to-skill mode map")
+    invocation.add_argument("--expect-revision", type=int, help="require this registry revision")
+    invocation.add_argument("--apply", action="store_true")
 
     update_parser = subparsers.add_parser(
         "update", help="compatibility alias for an atomic skill upgrade"
@@ -138,7 +185,7 @@ def build_parser() -> argparse.ArgumentParser:
     sync_parser.add_argument(
         "--target",
         action="append",
-        choices=["codex", "claude", "opencode", "universal"],
+        choices=SUPPORTED_TARGETS,
     )
     sync_parser.add_argument(
         "--on-conflict", choices=["error", "backup"], default="error"
@@ -154,8 +201,11 @@ def build_parser() -> argparse.ArgumentParser:
         item.add_argument(
             "--target",
             required=True,
-            choices=["codex", "claude", "opencode", "universal"],
+            choices=SUPPORTED_TARGETS,
         )
+        item.add_argument("--expect-revision", type=int, help="require this registry revision")
+        item.add_argument("--expect-path", help="require this previewed path fingerprint")
+        item.add_argument("--expect-destination", help="require this previewed absolute destination")
         if command == "enable":
             item.add_argument(
                 "--on-conflict", choices=["error", "backup"], default="error"
@@ -235,7 +285,7 @@ def build_parser() -> argparse.ArgumentParser:
     export_parser.add_argument("skill")
     export_parser.add_argument("destination", type=Path)
     export_parser.add_argument(
-        "--target", choices=["codex", "claude", "opencode", "universal"]
+        "--target", choices=SUPPORTED_TARGETS
     )
     export_parser.add_argument("--apply", action="store_true")
     return parser
@@ -265,6 +315,14 @@ def print_result(result: dict[str, Any], *, as_json: bool) -> None:
     apply = result.get("apply")
     suffix = " [APPLIED]" if apply is True else " [DRY RUN]" if apply is False else ""
     print(f"Skills Papa: {operation}{suffix}")
+    if operation in {"status", "doctor"} and "binding_count" in result:
+        print(f"Cindy bindings: {result['binding_count']}, invalid: {result['invalid_binding_count']}")
+        if operation == "status":
+            for record in result["bindings"]:
+                status = ("invalid" if not record["valid"] else "enabled" if record["enabled"] else "disabled")
+                print(f"- {record.get('name') or record.get('id', '?')}: {status} ({record.get('entry', '')})")
+        for error in result["binding_errors"]:
+            print(error)
     if operation == "status":
         print(f"State: {result.get('state_home')}")
         print(f"Registered skills: {result.get('count', 0)}")
@@ -280,6 +338,24 @@ def print_result(result: dict[str, Any], *, as_json: bool) -> None:
     elif operation == "doctor":
         print("OK" if result.get("ok") else "Problems found")
         print(f"Checked skills: {result.get('checked_skills', 0)}")
+    elif operation in {"inspect-local", "deploy-local"}:
+        print(f"{result['skill']}  {result.get('version') or ''}".rstrip())
+        print(f"Source  {result['source']}")
+        print(f"Source fingerprint  {result['source_fingerprint']}")
+        if operation == "deploy-local":
+            print(f"{result['status']}  {result['target']}  {result['destination']}")
+            print(f"Path fingerprint  {result['path_fingerprint']}")
+            print(f"Registry revision  {result['registry_revision']}")
+            if result.get("link_authority"):
+                print(f"Link authority  {result['link_authority']}")
+            for row in result.get("policy_translation", {}).get("readers", []):
+                print(f"Invocation  {row['target']}  {row['source_mode']} -> {row['target_mode']}  ({row['status']})")
+            _changes_human(result)
+    elif operation == "scopes":
+        for scope in result["scopes"]:
+            readers = ", ".join(scope.get("readers", []))
+            print("  ".join(filter(None, [scope["type"], scope.get("path"), scope.get("host"), scope.get("root"),
+                                          f"readers {readers}" if readers else ""])))
     elif operation == "audit":
         print(f"Skills found: {result.get('skill_count', 0)}")
         print(f"Divergent skills: {result.get('divergent_count', 0)}")
@@ -289,10 +365,13 @@ def print_result(result: dict[str, Any], *, as_json: bool) -> None:
         print(f"Owner-managed exclusions: {result.get('owner_managed_count', 0)}")
     elif operation == "migrate":
         print(f"Skills ready to adopt: {len(result.get('skills', {}))}")
+        for entry in result.get("native_adoption_candidates", []):
+            print(f"Native directory: use adopt {entry['skill']} --target {entry['target']}")
         print(f"Invalid occurrences skipped: {result.get('invalid_count', 0)}")
         print(
             f"Owner-managed occurrences skipped: {result.get('owner_managed_count', 0)}"
         )
+        print(f"Library-managed occurrences skipped: {result.get('library_managed_count', 0)}")
         _changes_human(result)
     elif operation == "upgrade-check":
         counts = result.get("counts", {})
@@ -311,17 +390,28 @@ def print_result(result: dict[str, Any], *, as_json: bool) -> None:
     elif operation == "import-lock":
         counts = result.get("counts", {})
         print(f"Lock: {result.get('lock_path')}")
-        print(f"Skills in lock: {counts.get('lock_skills', 0)}")
-        print(f"Origins to link: {counts.get('linked', 0)}")
+        invalid = result.get("invalid_count", 0)
+        print(f"Skills in lock: {counts.get('lock_skills', 0) + invalid}")
+        label = "Origins linked" if apply else "Origins to link"
+        print(f"{label}: {counts.get('linked', 0)}")
+        print(f"Already current: {counts.get('current', 0)}")
         print(f"Not registered: {counts.get('not_registered', 0)}")
+        print(f"Invalid entries: {invalid}")
         print(f"Conflicts: {counts.get('conflicts', 0)}")
+        for conflict in result.get("conflicts", []):
+            print(f"- {conflict['skill']}: current origin is {conflict['origin_type']}")
         _changes_human(result)
     else:
         _changes_human(result)
-        if result.get("transaction"):
-            print(f"Transaction: {result['transaction']}")
+        sync = result.get("sync", {})
+        if sync.get("changes"):
+            _changes_human(sync)
+        for warning in sync.get("warnings", []):
+            print(f"warning: {warning}", file=sys.stderr)
         if result.get("state_home"):
             print(f"State: {result['state_home']}")
+    if result.get("transaction"):
+        print(f"Transaction: {result['transaction']}")
     for warning in result.get("warnings", []):
         print(f"warning: {warning}", file=sys.stderr)
     for error in result.get("errors", []):
@@ -329,16 +419,13 @@ def print_result(result: dict[str, Any], *, as_json: bool) -> None:
 
 
 def _default_targets(state: State) -> list[str]:
-    value = state.config().get("default_targets", ["codex", "claude", "opencode"])
+    value = state.config().get("default_targets", list(DEFAULT_ENABLED_TARGETS))
     if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
         raise ValidationError("config.default_targets must be a string list")
     return value
 
 
-def _registered_upgrade_source(entry: dict[str, Any]) -> tuple[str, str, str | None]:
-    origin = entry.get("origin", {})
-    if not isinstance(origin, dict):
-        raise ValidationError("skill origin has invalid shape")
+def _registered_upgrade_source(origin: dict[str, Any]) -> tuple[str, str, str | None]:
     origin_type = origin.get("type")
     if origin_type == "local":
         source = origin.get("path") or origin.get("source")
@@ -378,8 +465,23 @@ def _upgrade_one(
     entry = state.registry()["skills"].get(name)
     if entry is None:
         raise ValidationError(f"skill is not registered: {name}")
+    origin = entry.get("origin", {})
+    if not isinstance(origin, dict):
+        raise ValidationError("skill origin has invalid shape")
+    if origin.get("type") in {"adopted-local", "local-package"}:
+        from .adoption import read_source
+
+        if any(v is not None for v in (source_override, subdir_override, fetcher_override)):
+            raise ValidationError("edit the registered native source to upgrade this skill")
+        pending = read_source(state, name, origin["host"], origin)
+        upgrade = manager.apply_upgrade if apply else manager.plan_upgrade
+        return upgrade(pending, on_conflict=on_conflict)
+    if origin.get("type") in LIBRARY_ORIGINS:
+        if source_override is not None or subdir_override is not None or fetcher_override is not None:
+            raise ValidationError("library profiles must be upgraded in the library, preserving host overlays")
+        return upgrade_library(manager, name, apply=apply)
     if source_override is None:
-        source, fetcher, registered_subdir = _registered_upgrade_source(entry)
+        source, fetcher, registered_subdir = _registered_upgrade_source(origin)
         subdir = subdir_override or registered_subdir
     else:
         source = source_override
@@ -392,7 +494,7 @@ def _upgrade_one(
         skill=name,
         subdir=subdir,
         fetcher=fetcher,
-        vercel_package=vercel_package_from_config(state.config()),
+        config=state.config(),
     ) as resolved:
         pending = state.build_pending_manifest(
             resolved.path, origin=resolved.origin, expected_name=name
@@ -455,16 +557,60 @@ def _check_all_upgrades(state: State, manager: Manager) -> dict[str, Any]:
 
 
 def run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
-    state = State(args.home)
-    manager = Manager(state)
+    from .scopes import direct_project, enroll, list_scopes, select
+
+    main_state = State(args.home or default_state_home())
+    project = args.project.expanduser().resolve() if args.project is not None else None
     command = args.command
+    direct = direct_project(main_state)
+    if direct and (project is not None or command in {"init", "scopes"}):
+        raise ValidationError("select projects through the main --home for enrollment and scope listing")
+    root = args.root.expanduser().resolve() if args.root else None
+    if project is None and (args.host or root):
+        raise ValidationError("--host and --root require --project")
     if command == "init":
-        result = manager.init(
-            apply=args.apply,
-            target_overrides=dict(args.target),
-        )
-        return result, 0
+        if len(dict(args.target)) != len(args.target):
+            raise ValidationError("repeat project init separately for each physical root")
+        return enroll(main_state, project, dict(args.target), args.apply, args.host, root, args.reader), 0
+    if command == "scopes":
+        if project is not None:
+            raise ValidationError("scopes lists all projects; omit --project")
+        return {"operation": "scopes", "scopes": list_scopes(main_state)}, 0
+    if command in {"inspect-local", "deploy-local"}:
+        from .local_package import run as run_local
+
+        return run_local(main_state, project, root, args), 0
+    state = main_state
+    if project is not None:
+        target = getattr(args, "target", None)
+        implicit_host = target if isinstance(target, str) else target[0] if target and len(target) == 1 else None
+        state = select(main_state, project, args.host or implicit_host, root)
+        if command not in {"binding", "project-link", "native-link"} and target is not None:
+            from .scopes import resolve_target
+            args.target = ([resolve_target(state, name) for name in target] if isinstance(target, list)
+                           else resolve_target(state, target))
     state.require_initialized()
+    manager = Manager(state)
+    if command in {"project-link", "native-link"}:
+        from .project_links import run as run_project_link
+        return run_project_link(state, args), 0
+    if command == "binding":
+        from .bindings import run as run_binding
+
+        result = run_binding(state, args)
+        return result if isinstance(result, tuple) else (result, 0)
+    if command == "adopt":
+        from .adoption import adopt
+
+        return adopt(manager, args.skill, args.target, apply=args.apply,
+                     expected_tree=args.expect_path, expected_revision=args.expect_revision), 0
+    if command == "invocation":
+        try:
+            with args.policy.open(encoding="utf-8") as source:
+                policy = json.load(source)
+        except (OSError, ValueError) as exc:
+            raise ValidationError(f"invalid invocation policy file: {exc}") from exc
+        return manager.invocation(policy, apply=args.apply, expect_revision=args.expect_revision), 0
     if command in {"add", "import"}:
         targets = args.target or _default_targets(state)
         with resolve_source(
@@ -472,21 +618,17 @@ def run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             skill=args.skill,
             subdir=args.subdir,
             fetcher=args.fetcher,
-            vercel_package=vercel_package_from_config(state.config()),
+            config=state.config(),
         ) as resolved:
             pending = state.build_pending_manifest(
                 resolved.path, origin=resolved.origin
             )
-            result = manager.plan_register(pending, targets, replace=args.replace)
+            register = manager.apply_register if args.apply else manager.plan_register
+            result = register(
+                pending, targets, replace=args.replace, sync=args.sync, on_conflict=args.on_conflict
+            )
             result["apply"] = args.apply
-            result["sync_after_register"] = bool(args.sync)
-            if args.apply:
-                result = manager.apply_register(pending, targets, replace=args.replace)
-                result["apply"] = True
-                if args.sync:
-                    result["sync"] = manager.apply_sync(
-                        [pending.name], targets, on_conflict=args.on_conflict
-                    )
+            result["sync_after_register"] = args.sync
             return result, 0
     if command == "update":
         if args.apply and not args.sync:
@@ -540,16 +682,17 @@ def run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             result = manager.plan_sync(names, args.target, on_conflict=args.on_conflict)
             result["apply"] = False
         return result, 0
-    if command == "enable":
+    if command in {"enable", "disable"}:
         return manager.set_enabled(
             args.skill,
             args.target,
-            True,
+            command == "enable",
             apply=args.apply,
-            on_conflict=args.on_conflict,
+            on_conflict=getattr(args, "on_conflict", "error"),
+            expect_revision=args.expect_revision,
+            expect_path=args.expect_path,
+            expect_destination=args.expect_destination,
         ), 0
-    if command == "disable":
-        return manager.set_enabled(args.skill, args.target, False, apply=args.apply), 0
     if command == "remove":
         return manager.remove(args.skill, apply=args.apply), 0
     if command == "exclude":
@@ -614,35 +757,24 @@ def run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             )
         return result, 0
     if command == "export":
-        if not args.apply:
-            return {
-                "operation": "export",
-                "apply": False,
-                "changes": [
-                    {
-                        "action": "export",
-                        "skill": args.skill,
-                        "path": str(args.destination.expanduser()),
-                        "target": args.target,
-                    }
-                ],
-            }, 0
-        result = manager.export(
-            args.skill, args.destination.expanduser().resolve(), target=args.target
-        )
-        result["apply"] = True
-        return result, 0
+        return manager.export(
+            args.skill, args.destination, target=args.target, apply=args.apply
+        ), 0
     raise ValidationError(f"unsupported command: {command}")
 
 
 def main(argv: list[str] | None = None) -> None:
-    parser = build_parser()
-    args = parser.parse_args(argv)
+    arguments = sys.argv[1:] if argv is None else argv
+    option_end = arguments.index("--") if "--" in arguments else len(arguments)
+    json_errors = "--json" in arguments[:option_end]
+    parser = build_parser(json_errors=json_errors)
     try:
+        args = parser.parse_args(arguments)
+        json_errors = args.json
         result, exit_code = run(args)
         print_result(result, as_json=args.json)
-    except SkillsPapaError as exc:
-        if args.json:
+    except (SkillsPapaError, OSError) as exc:
+        if json_errors:
             print(
                 json.dumps(
                     {
